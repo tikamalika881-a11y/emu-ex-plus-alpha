@@ -576,7 +576,7 @@ class MemorySearchView : public TableView, public MainAppHelper
 			const auto* value = memorySearchPointer(candidate.address);
 			if(!value)
 				continue;
-			resultItems.emplace_back(std::format("\${:06X} = \${:02X}", candidate.address, *value), attachParams(),
+			resultItems.emplace_back(std::format("${:06X} = ${:02X}", candidate.address, *value), attachParams(),
 				[this, candidateIndex](const Input::Event& e) { addCheat(candidateIndex, e); });
 		}
 		const auto first = resultItems.empty() ? 0 : resultOffset + 1;
