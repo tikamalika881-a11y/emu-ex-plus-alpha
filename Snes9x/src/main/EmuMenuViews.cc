@@ -5,7 +5,9 @@
 #ifndef SNES9X_VERSION_1_4
 #include <apu/apu.h>
 #include <apu/bapu/snes/snes.hpp>
+#include <memmap.h>
 #include <ppu.h>
+#include <unordered_set>
 #endif
 import system;
 import emuex;
@@ -264,6 +266,351 @@ public:
 	{}
 };
 
+#ifndef SNES9X_VERSION_1_4
+namespace
+{
+struct MemorySearchCandidate
+{
+	uint32_t address{};
+	uint8_t previous{};
+};
+
+std::vector<MemorySearchCandidate> memorySearchCandidates;
+uint32_t memorySearchRomCrc{};
+bool memorySearchHasSession{};
+
+// Resolve only real, writable RAM mappings. Never read I/O registers as part
+// of a scan: reading some SNES registers has side effects or returns open bus.
+static uint8_t* memorySearchPointer(uint32_t address)
+{
+	const auto block = (address & 0xffffff) >> MEMMAP_SHIFT;
+	auto* mapped = Memory.Map[block];
+	const auto mapping = reinterpret_cast<uintptr_t>(mapped);
+
+	if(!Memory.BlockIsRAM[block] && mapping != CMemory::MAP_BWRAM)
+		return nullptr;
+
+	// Directly mapped WRAM (and any other plain RAM range).
+	if(mapping >= CMemory::MAP_LAST)
+		return mapped + (address & 0xffff);
+
+	switch(mapping)
+	{
+		case CMemory::MAP_LOROM_SRAM:
+			if(!Memory.SRAM || !Memory.SRAMMask)
+				return nullptr;
+			return Memory.SRAM + (((((address & 0xff0000) >> 1) | (address & 0x7fff)) & Memory.SRAMMask));
+
+		case CMemory::MAP_LOROM_SRAM_B:
+			if(!Multi.sramB || !Multi.sramMaskB)
+				return nullptr;
+			return Multi.sramB + (((((address & 0xff0000) >> 1) | (address & 0x7fff)) & Multi.sramMaskB));
+
+		case CMemory::MAP_HIROM_SRAM:
+			if(!Memory.SRAM || !Memory.SRAMMask)
+				return nullptr;
+			return Memory.SRAM + ((((address & 0x7fff) - 0x6000 + ((address & 0x1f0000) >> 3)) & Memory.SRAMMask));
+
+		case CMemory::MAP_BWRAM:
+			if(!Memory.BWRAM)
+				return nullptr;
+			return Memory.BWRAM + ((address & 0x7fff) - 0x6000);
+
+		// SA-1 and bitmap mappings have different address/write semantics.
+		// Exclude them rather than offering misleading cheat addresses.
+		default:
+			return nullptr;
+	}
+}
+
+enum class MemorySearchFilter
+{
+	Equal, Changed, Unchanged, Increased, Decreased
+};
+
+static void startMemorySearch()
+{
+	memorySearchCandidates.clear();
+	std::unordered_set<uintptr_t> seenPointers;
+	seenPointers.reserve(160000);
+
+	for(uint32_t block = 0; block < MEMMAP_NUM_BLOCKS; ++block)
+	{
+		const auto mapping = reinterpret_cast<uintptr_t>(Memory.Map[block]);
+		if(!Memory.BlockIsRAM[block] && mapping != CMemory::MAP_BWRAM)
+			continue;
+
+		const uint32_t firstAddress = block << MEMMAP_SHIFT;
+		for(uint32_t offset = 0; offset < MEMMAP_BLOCK_SIZE; ++offset)
+		{
+			const uint32_t address = firstAddress | offset;
+			auto* value = memorySearchPointer(address);
+			if(!value)
+				continue;
+
+			const auto pointerKey = reinterpret_cast<uintptr_t>(value);
+			if(seenPointers.insert(pointerKey).second)
+				memorySearchCandidates.push_back({address, *value});
+		}
+	}
+
+	memorySearchRomCrc = Memory.ROMCRC32;
+	memorySearchHasSession = true;
+}
+
+static size_t refineMemorySearch(MemorySearchFilter filter, uint8_t target = 0)
+{
+	if(!memorySearchHasSession || memorySearchRomCrc != Memory.ROMCRC32)
+	{
+		memorySearchCandidates.clear();
+		memorySearchHasSession = false;
+		return 0;
+	}
+
+	auto out = memorySearchCandidates.begin();
+	for(auto it = memorySearchCandidates.begin(); it != memorySearchCandidates.end(); ++it)
+	{
+		auto* currentPointer = memorySearchPointer(it->address);
+		if(!currentPointer)
+			continue;
+
+		const uint8_t current = *currentPointer;
+		bool keep{};
+		switch(filter)
+		{
+			case MemorySearchFilter::Equal:     keep = current == target; break;
+			case MemorySearchFilter::Changed:   keep = current != it->previous; break;
+			case MemorySearchFilter::Unchanged: keep = current == it->previous; break;
+			case MemorySearchFilter::Increased: keep = current > it->previous; break;
+			case MemorySearchFilter::Decreased: keep = current < it->previous; break;
+		}
+
+		if(keep)
+		{
+			it->previous = current;
+			*out++ = *it;
+		}
+	}
+	memorySearchCandidates.erase(out, memorySearchCandidates.end());
+	return memorySearchCandidates.size();
+}
+
+static bool parseMemorySearchByte(const char* text, uint8_t& value)
+{
+	if(!text)
+		return false;
+	const auto length = std::strlen(text);
+	if(length < 1 || length > 2)
+		return false;
+	for(size_t i = 0; i < length; ++i)
+	{
+		const char c = text[i];
+		if(!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')))
+			return false;
+	}
+	value = static_cast<uint8_t>(std::strtoul(text, nullptr, 16));
+	return true;
+}
+}
+
+class MemorySearchView : public TableView, public MainAppHelper
+{
+	static constexpr size_t MaxVisibleResults = 50;
+	static constexpr size_t ActionCount = 9;
+	size_t resultOffset{};
+
+	TextMenuItem newScan
+	{
+		"New Scan (Unknown Value)", attachParams(),
+		[this](const Input::Event&)
+		{
+			if(!system().hasContent())
+				return;
+			startMemorySearch();
+			resultOffset = 0;
+			refreshResults();
+			app().postMessage(false, std::format("Scan complete: {} candidates", memorySearchCandidates.size()).c_str());
+		}
+	};
+
+	TextMenuItem equalValue
+	{
+		"Equal To Value...", attachParams(),
+		[this](const Input::Event& e)
+		{
+			if(!checkSearchSession())
+				return;
+			pushAndShowNewCollectValueInputView<const char*>(attachParams(), e, "Input byte value (hex, 00-FF)", "",
+				[this](CollectTextInputView&, const char* str)
+				{
+					uint8_t value{};
+					if(!parseMemorySearchByte(str, value))
+					{
+						app().postMessage(true, "Enter 1 or 2 hexadecimal digits");
+						return false;
+					}
+					refineMemorySearch(MemorySearchFilter::Equal, value);
+					resultOffset = 0;
+					refreshResults();
+					return true;
+				});
+		}
+	};
+
+	TextMenuItem changed
+	{
+		"Changed", attachParams(), [this](const Input::Event&) { applyFilter(MemorySearchFilter::Changed); }
+	};
+	TextMenuItem unchanged
+	{
+		"Unchanged", attachParams(), [this](const Input::Event&) { applyFilter(MemorySearchFilter::Unchanged); }
+	};
+	TextMenuItem increased
+	{
+		"Increased", attachParams(), [this](const Input::Event&) { applyFilter(MemorySearchFilter::Increased); }
+	};
+	TextMenuItem decreased
+	{
+		"Decreased", attachParams(), [this](const Input::Event&) { applyFilter(MemorySearchFilter::Decreased); }
+	};
+	TextMenuItem previousResults
+	{
+		"Previous 50 Results", attachParams(),
+		[this](const Input::Event&)
+		{
+			resultOffset = resultOffset >= MaxVisibleResults ? resultOffset - MaxVisibleResults : 0;
+			refreshResults();
+		}
+	};
+	TextMenuItem nextResults
+	{
+		"Next 50 Results", attachParams(),
+		[this](const Input::Event&)
+		{
+			if(resultOffset + MaxVisibleResults < memorySearchCandidates.size())
+			{
+				resultOffset += MaxVisibleResults;
+				refreshResults();
+			}
+		}
+	};
+	TextHeadingMenuItem resultsHeading{"Results: 0", attachParams()};
+
+	std::array<MenuItem*, ActionCount> actionItems
+	{
+		&newScan, &equalValue, &changed, &unchanged, &increased, &decreased,
+		&previousResults, &nextResults, &resultsHeading
+	};
+	std::vector<TextMenuItem> resultItems;
+
+	bool checkSearchSession()
+	{
+		if(!system().hasContent())
+			return false;
+		if(!memorySearchHasSession || memorySearchRomCrc != Memory.ROMCRC32)
+		{
+			memorySearchCandidates.clear();
+			memorySearchHasSession = false;
+			refreshResults();
+			app().postMessage(true, "Start a new scan for this game first");
+			return false;
+		}
+		return true;
+	}
+
+	void applyFilter(MemorySearchFilter filter)
+	{
+		if(!checkSearchSession())
+			return;
+		const auto count = refineMemorySearch(filter);
+		resultOffset = 0;
+		refreshResults();
+		app().postMessage(false, std::format("{} candidates remain", count).c_str());
+	}
+
+	void addCheat(size_t index, const Input::Event& e)
+	{
+		if(!checkSearchSession() || index >= memorySearchCandidates.size())
+			return;
+		const auto candidate = memorySearchCandidates[index];
+		const auto* current = memorySearchPointer(candidate.address);
+		if(!current)
+			return;
+		const auto initialValue = *current;
+		pushAndShowNewCollectValueInputView<const char*>(attachParams(), e,
+			"Cheat byte (hex, 00-FF)", std::format("{:02X}", initialValue),
+			[this, candidate](CollectTextInputView&, const char* str)
+			{
+				uint8_t value{};
+				if(!parseMemorySearchByte(str, value))
+				{
+					app().postMessage(true, "Enter 1 or 2 hexadecimal digits");
+					return false;
+				}
+				const auto code = std::format("{:06X}={:02X}", candidate.address, value);
+				auto* cheat = system().newCheat(app(), "Memory Search", {code.c_str()});
+				if(!cheat)
+				{
+					app().postMessage(true, "Could not create memory patch");
+					return false;
+				}
+				system().setCheatEnabled(*cheat, true);
+				app().postMessage(false, "Memory patch added and enabled");
+				return true;
+			});
+	}
+
+	void refreshResults()
+	{
+		resultItems.clear();
+		resultItems.reserve(MaxVisibleResults);
+		if(resultOffset >= memorySearchCandidates.size())
+			resultOffset = memorySearchCandidates.size() > MaxVisibleResults
+				? ((memorySearchCandidates.size() - 1) / MaxVisibleResults) * MaxVisibleResults : 0;
+		const auto remaining = memorySearchCandidates.size() - resultOffset;
+		const auto visibleCount = std::min(remaining, MaxVisibleResults);
+		for(size_t i = 0; i < visibleCount; ++i)
+		{
+			const auto candidateIndex = resultOffset + i;
+			const auto candidate = memorySearchCandidates[candidateIndex];
+			const auto* value = memorySearchPointer(candidate.address);
+			if(!value)
+				continue;
+			resultItems.emplace_back(std::format("\${:06X} = \${:02X}", candidate.address, *value), attachParams(),
+				[this, candidateIndex](const Input::Event& e) { addCheat(candidateIndex, e); });
+		}
+		const auto first = resultItems.empty() ? 0 : resultOffset + 1;
+		const auto last = resultOffset + resultItems.size();
+		resultsHeading.compile(std::format("Results: {}-{} of {}", first, last, memorySearchCandidates.size()));
+		resultsHeading.place();
+	}
+
+public:
+	MemorySearchView(ViewAttachParams attach):
+		TableView
+		{
+			"SNES Memory Search",
+			attach,
+			[this](ItemMessage msg) -> ItemReply
+			{
+				return msg.visit(overloaded
+				{
+					[&](const ItemsMessage&) -> ItemReply { return ActionCount + resultItems.size(); },
+					[&](const GetItemMessage& m) -> ItemReply
+					{
+						if(m.idx < ActionCount)
+							return actionItems[m.idx];
+						return &resultItems[m.idx - ActionCount];
+					}
+				});
+			}
+		}
+	{
+		refreshResults();
+	}
+};
+#endif
+
 class CustomSystemActionsView : public SystemActionsView
 {
 private:
@@ -279,10 +626,25 @@ private:
 		}
 	};
 
+	#ifndef SNES9X_VERSION_1_4
+	TextMenuItem memorySearch
+	{
+		"Memory Search", attachParams(),
+		[this](TextMenuItem &, View &, Input::Event e)
+		{
+			if(system().hasContent())
+				pushAndShow(makeView<MemorySearchView>(), e);
+		}
+	};
+	#endif
+
 public:
 	CustomSystemActionsView(ViewAttachParams attach): SystemActionsView{attach, true}
 	{
 		item.emplace_back(&options);
+		#ifndef SNES9X_VERSION_1_4
+		item.emplace_back(&memorySearch);
+		#endif
 		loadStandardItems();
 	}
 };
